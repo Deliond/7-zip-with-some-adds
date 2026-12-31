@@ -1,19 +1,49 @@
 name: Build with Extract Here (Smart)
-# Aplica smart-extract.patch sobre el codigo y compila el instalador x64 (modo oscuro + Extract Here (Smart)).
-# Se ejecuta en cada push a main (p. ej. al pulsar "Sync fork") o a mano desde la pestana Actions.
 on:
   push:
     branches:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
+  # On "Run workflow": bring in the newest official 7-Zip sources, if there are any
+  update:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.up.outputs.ref }}
+      new: ${{ steps.up.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: up
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          old=$(sed -n 's/^set VERSION_TAG=//p' build.cmd | tr -d '\r')
+          new=$(gh api repos/ip7z/7zip/releases/latest --jq .tag_name)
+          echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "Current: $old  Latest: $new"
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ "$old" = "$new" ]; then exit 0; fi
+          git fetch --depth 1 https://github.com/ip7z/7zip "refs/tags/$old:refs/tags/$old" "refs/tags/$new:refs/tags/$new"
+          git diff --binary "$old" "$new" -- C CPP Asm DOC | git apply --3way --ignore-whitespace --whitespace=nowarn
+          sed -i "s/^set VERSION=[0-9]*/set VERSION=${new//./}/; s/^set VERSION_TAG=[0-9.]*/set VERSION_TAG=$new/" build.cmd
+          git add -A
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Update 7-Zip sources to $new"
+          git push -f origin HEAD:auto-update
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: update
     runs-on: windows-latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.update.outputs.ref }}
           submodules: 'recursive'
 
       - name: Apply Smart Extract patch
@@ -44,3 +74,14 @@ jobs:
         with:
           name: 7z-dark-smart-x64-fluent-installer
           path: x64-fluent-installer-bin
+
+  # Keep the new version only if it built
+  save:
+    needs: [update, build]
+    if: needs.update.outputs.new != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.update.outputs.ref }}
+      - run: git push origin "HEAD:$GITHUB_REF_NAME"
